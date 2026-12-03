@@ -53,6 +53,8 @@ SH
       libsoup_3
       libayatana-appindicator
       glib-networking
+      # GE-Proton loads GnuTLS for Wine's Schannel TLS support.
+      gnutls
       # The AppImage FHS defaults only supply base/ugly plugins. WebKit aborts
       # when media playback needs autoaudiosink (from good) and it is missing.
       gst_all_1.gst-plugins-good
