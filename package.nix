@@ -1,4 +1,4 @@
-{ lib, fetchurl, runCommand, writeShellScript, python3, dpkg, buildFHSEnv
+{ lib, fetchurl, runCommand, writeShellScript, python3, coreutils, buildFHSEnv
 , appimageTools, glib-networking
 }:
 
@@ -6,43 +6,27 @@ let
   pname = "epic-games-launcher";
   bootstrap = builtins.fromJSON (builtins.readFile ./bootstrap.json);
   inherit (bootstrap) version;
-  fhsMount = "/usr/epic-games-launcher";
-  fhsBinary = "${fhsMount}/installation/usr/bin/EpicGamesLauncher";
 
   # This is the initial per-user installation, not a pin on subsequent updates.
   src = fetchurl {
     inherit (bootstrap) url hash;
   };
 
-  contents = runCommand "${pname}-${version}-desktop" { nativeBuildInputs = [ dpkg ]; } ''
-    dpkg-deb -x ${src} unpacked
-    mkdir -p "$out/share"
-    cp -r unpacked/usr/share/applications unpacked/usr/share/icons "$out/share/"
-  '';
+  contents = appimageTools.extract {
+    inherit pname version src;
+  };
 
   updater = runCommand "${pname}-user-updater" { } ''
-    mkdir -p "$out/libexec/epic-updater"
+    mkdir -p "$out/libexec"
     substitute ${./scripts/launcher.py} "$out/libexec/launcher.py" \
       --subst-var-by python ${python3}/bin/python3 \
-      --subst-var-by dpkgDeb ${dpkg}/bin/dpkg-deb \
-      --subst-var-by dpkgQuery ${dpkg}/bin/dpkg-query \
-      --subst-var-by seed ${src} \
-      --subst-var-by fhsBinary ${fhsBinary} \
-      --subst-var-by runtime "$out"
+      --subst-var-by seed ${src}
     cp ${./scripts/autostart.py} "$out/libexec/autostart.py"
     chmod +x "$out/libexec/launcher.py"
-    for command in dpkg pkexec sudo; do
-      cat > "$out/libexec/epic-updater/$command" <<SH
-#!${python3}/bin/python3
-import os, sys
-os.execv("$out/libexec/launcher.py", ["launcher.py", "$command", *sys.argv[1:]])
-SH
-      chmod +x "$out/libexec/epic-updater/$command"
-    done
   '';
 
   start = writeShellScript "epic-games-launcher-start" ''
-    exec ${updater}/libexec/launcher.py run ${fhsBinary} "$@"
+    exec ${updater}/libexec/launcher.py run "$@"
   '';
 
   fhs = appimageTools.defaultFhsEnvArgs;
@@ -69,34 +53,55 @@ SH
       export EGL_NIX_WRAPPER="$0"
       EGL_NIX_LAUNCHER_ROOT=$(${updater}/libexec/launcher.py init) || exit "$?"
       export EGL_NIX_LAUNCHER_ROOT
+
+      # NixOS can dispatch AppImages through /run/binfmt to appimage-run.
+      # Its generic FHS root would hide this package's libraries (notably
+      # GnuTLS needed by Proton). Replace that interpreter only inside our
+      # mount namespace, so initial launches and self-update restarts use the
+      # extractor directly and retain this FHS root.
+      appimageBinfmtArgs=()
+      for handler in /run/binfmt/appimage_type_1 /run/binfmt/appimage_type_2; do
+        if [ -e "$handler" ]; then
+          interpreter=$(${coreutils}/bin/readlink -f "$handler")
+          appimageBinfmtArgs+=(
+            --ro-bind ${appimageTools.appimage-exec}/bin/appimage-exec.sh "$interpreter"
+          )
+        fi
+      done
     '';
-    extraBuildCommands = ''
-      mkdir -p "$out${fhsMount}"
-    '';
-    extraBwrapArgs = [
-      # Epic requires the executable under /usr and these Debian directories
-      # before it runs dpkg -S. Bind the parent so a relaunch in the same
-      # namespace sees atomic swaps of installation/.
-      ''--ro-bind "$EGL_NIX_LAUNCHER_ROOT" ${fhsMount}''
-      "--tmpfs /var"
-      "--symlink /run /var/run"
-      "--dir /var/lib/dpkg"
-      "--dir /etc/apt"
-    ];
+    extraBwrapArgs = [ ''"''${appimageBinfmtArgs[@]}"'' ];
     profile = ''
       export GIO_EXTRA_MODULES="${glib-networking}/lib/gio/modules"
     '';
 
     extraInstallCommands = ''
-      cp -r ${contents}/share "$out/"
+      mkdir -p "$out/share"
+      cp -r ${contents}/usr/share/applications ${contents}/usr/share/icons "$out/share/"
       substituteInPlace "$out/share/applications/epic-games-launcher.desktop" \
         --replace-fail 'Exec=EpicGamesLauncher' "Exec=$out/bin/${pname}" \
         --replace-fail 'Icon=EpicGamesLauncher' \
-          "Icon=$out/share/icons/hicolor/256x256@2/apps/EpicGamesLauncher.png"
+          "Icon=$out/share/icons/hicolor/256x256/apps/EpicGamesLauncher.png"
     '';
 
     passthru = {
       inherit updater;
+      tests.desktop = runCommand "${pname}-desktop-tests" { } ''
+        desktop="${launcher}/share/applications/epic-games-launcher.desktop"
+        icon=$(sed -n 's/^Icon=//p' "$desktop")
+        test -s "$icon"
+        grep -Fx "Exec=${launcher}/bin/${pname} %u" "$desktop"
+        touch "$out"
+      '';
+      tests.tls-library = runCommand "${pname}-tls-library-tests" { } ''
+        # Validate the library and transitive dependencies exposed to Proton.
+        ${python3}/bin/python3 - <<'PYTHON'
+        import ctypes
+        tls = ctypes.CDLL("${launcher.fhsenv}/usr/lib64/libgnutls.so.30")
+        tls.gnutls_check_version.restype = ctypes.c_char_p
+        assert tls.gnutls_check_version(None)
+        PYTHON
+        touch "$out"
+      '';
       tests.media-plugins = runCommand "${pname}-media-plugin-tests" { } ''
         # Inspect the plugins actually installed in the generated x86_64 FHS
         # root, without needing nested bubblewrap or a running audio server.

@@ -1,22 +1,19 @@
 #!@python@
-"""Bootstrap and install Epic's Debian payload in a private user directory."""
+"""Seed a writable AppImage and supervise Epic's own updater and relaunches."""
 import ctypes
 import fcntl
 import os
 from pathlib import Path
 import subprocess
+import shutil
 import sys
 import signal
 
 from autostart import Autostart, prepare_bridge
 import tempfile
 
-DPKG_DEB = "@dpkgDeb@"
-DPKG_QUERY = "@dpkgQuery@"
 SEED = "@seed@"
-RUNTIME = "@runtime@"
-FHS_BINARY = "@fhsBinary@"
-DEB_BINARY = "usr/bin/EpicGamesLauncher"
+APPIMAGE_NAME = "EpicGamesLauncher-x86_64.AppImage"
 PR_SET_CHILD_SUBREAPER = 36
 
 
@@ -26,62 +23,26 @@ def root():
                     / "epic-games-launcher")).absolute()
 
 
-def install(package, *, bootstrap=False):
+def install(package):
     state = root()
     state.mkdir(parents=True, exist_ok=True)
     with (state / "install.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        destination = state / "installation"
-        if bootstrap and (destination / DEB_BINARY).is_file():
+        destination = state / APPIMAGE_NAME
+        # Never replace a self-updated image with the Nix bootstrap, even after
+        # a rebuild or rollback. The old Debian installation is left untouched.
+        if destination.is_file():
             return
-        fields = subprocess.check_output(
-            [DPKG_DEB, "-f", str(package), "Package", "Architecture"], text=True)
-        if fields.splitlines() != ["Package: epic-games-launcher", "Architecture: amd64"]:
-            raise ValueError("Expected the epic-games-launcher amd64 Debian package")
+        with package.open("rb") as source:
+            header = source.read(20)
+        if (header[:7] != b"\x7fELF\x02\x01\x01" or header[8:11] != b"AI\x02"
+                or header[18:20] != b"\x3e\x00"):
+            raise ValueError("Expected an x86_64 type 2 AppImage")
         with tempfile.TemporaryDirectory(prefix=".install-", dir=state) as temporary:
-            staged = Path(temporary) / "installation"
-            subprocess.run([DPKG_DEB, "-x", str(package), str(staged)], check=True)
-            binary = staged / DEB_BINARY
-            if binary.is_symlink() or not binary.is_file() or not os.access(binary, os.X_OK):
-                raise ValueError("Package has no executable usr/bin/EpicGamesLauncher")
-            with binary.open("rb") as executable:
-                if executable.read(4) != b"\x7fELF":
-                    raise ValueError("Launcher is not an ELF executable")
-            # Keep a real, private dpkg ownership database for the upstream probe.
-            # Maintainer scripts are deliberately not executed.
-            database = staged / "var/lib/dpkg"
-            (database / "info").mkdir(parents=True)
-            control = subprocess.check_output([DPKG_DEB, "-f", str(package)], text=True)
-            (database / "status").write_text("Status: install ok installed\n" + control + "\n")
-            (database / "info/epic-games-launcher.list").write_text(
-                f"/{DEB_BINARY}\n{destination / DEB_BINARY}\n")
-            if destination.exists():
-                # Exchange whole installations atomically, including libraries and
-                # ownership metadata. A failed extraction leaves the old one intact.
-                libc = ctypes.CDLL(None, use_errno=True)
-                exchange = libc.renameat2
-                exchange.argtypes = [ctypes.c_int, ctypes.c_char_p,
-                                     ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
-                exchange.restype = ctypes.c_int
-                if exchange(-100, os.fsencode(staged), -100, os.fsencode(destination), 2):
-                    error = ctypes.get_errno()
-                    raise OSError(error, os.strerror(error))
-            else:
-                staged.rename(destination)
-
-
-def dpkg(arguments):
-    if len(arguments) == 2 and arguments[0] in ("-S", "--search"):
-        database = root() / "installation/var/lib/dpkg"
-        option, path = arguments
-        if path == FHS_BINARY:
-            # The Debian path is also recorded by older per-user installs.
-            path = "/" + DEB_BINARY
-        return subprocess.call([DPKG_QUERY, "--admindir=" + str(database), option, path])
-    if len(arguments) == 2 and arguments[0] in ("-i", "--install"):
-        install(Path(arguments[1]))
-        return 0
-    raise ValueError("Unsupported dpkg operation in the per-user launcher runtime")
+            staged = Path(temporary) / APPIMAGE_NAME
+            shutil.copyfile(package, staged)
+            staged.chmod(0o755)
+            staged.replace(destination)
 
 
 def relaunched_pid(binary):
@@ -90,7 +51,25 @@ def relaunched_pid(binary):
     children = Path(f"/proc/self/task/{os.getpid()}/children").read_text().split()
     for pid in map(int, children):
         try:
-            if os.path.samefile(f"/proc/{pid}/exe", binary):
+            executable = Path(f"/proc/{pid}/exe")
+            if os.path.samefile(executable, binary):
+                return pid
+            # Relaunch can still be in the binfmt extractor or AppRun shell,
+            # before exec reaches the new payload. Both keep APPIMAGE pointing
+            # at our writable image; a game inheriting it is not a launcher.
+            environment = dict(entry.split(b"=", 1) for entry in
+                               Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
+                               if b"=" in entry)
+            if environment.get(b"APPIMAGE") != os.fsencode(binary):
+                continue
+            arguments = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+            appdir = environment.get(b"APPDIR")
+            entrypoints = [os.fsencode(binary)]
+            if appdir:
+                entrypoints.extend(appdir + suffix for suffix in
+                                   (b"/AppRun", b"/AppRun.wrapped"))
+            if (executable.readlink().name == "EpicGamesLauncher"
+                    or any(entry in arguments for entry in entrypoints)):
                 return pid
         except (FileNotFoundError, PermissionError, ProcessLookupError):
             continue
@@ -126,26 +105,21 @@ def run(binary, arguments):
 def main():
     command, *arguments = sys.argv[1:]
     if command == "init" and not arguments:
-        install(Path(SEED), bootstrap=True)
+        install(Path(SEED))
         with (root() / "install.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             if wrapper := os.environ.get("EGL_NIX_WRAPPER"):
                 prepare_bridge(root(), wrapper)
         print(root())
         return 0
-    if command == "dpkg":
-        return dpkg(arguments)
-    if command in ("pkexec", "sudo"):
-        # Tauri invokes pkexec dpkg -i <signed-download>. No elevation is needed.
-        # Never pass a failed update to the host's package manager or sudo.
-        if len(arguments) == 3 and arguments[0] == "dpkg" and arguments[1] in ("-i", "--install"):
-            return dpkg(arguments[1:])
-        raise ValueError("Only per-user launcher installation is supported")
-    if command == "run" and arguments:
-        binary, *arguments = arguments
-        os.environ.pop("APPIMAGE", None)
+    if command == "run":
+        binary = str(root() / APPIMAGE_NAME)
+        # The native runtime sets APPDIR to the extracted payload. APPIMAGE must
+        # remain the writable image: Epic uses it for update installation and
+        # relaunch. Extraction mode also applies to self-update restarts.
         os.environ.pop("APPDIR", None)
-        os.environ["PATH"] = RUNTIME + "/libexec/epic-updater:" + os.environ["PATH"]
+        os.environ["APPIMAGE"] = binary
+        os.environ["APPIMAGE_EXTRACT_AND_RUN"] = "1"
         return run(binary, arguments)
     raise ValueError("Unknown launcher helper command")
 

@@ -1,5 +1,5 @@
 {
-  description = "Epic Games Launcher Debian binary packaged for NixOS";
+  description = "Epic Games Launcher AppImage packaged for NixOS";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
 
@@ -13,7 +13,7 @@
       };
 
     checks.x86_64-linux = {
-      inherit (self.packages.x86_64-linux.default.tests) user-updates media-plugins;
+      inherit (self.packages.x86_64-linux.default.tests) user-updates media-plugins desktop tls-library;
     };
 
     nixosModules = {

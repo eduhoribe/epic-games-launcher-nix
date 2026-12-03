@@ -20,7 +20,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b # v31.11.3
 
-      - name: Refresh nixpkgs and the Debian package
+      - name: Refresh nixpkgs and the AppImage
         id: refresh
         run: |
           nix flake update nixpkgs
@@ -31,7 +31,7 @@ jobs:
 
       - name: Run launcher checks
         if: steps.refresh.outputs.changed == 'true'
-        run: nix build --no-link .#checks.x86_64-linux.user-updates .#checks.x86_64-linux.media-plugins
+        run: nix build --no-link .#checks.x86_64-linux.user-updates .#checks.x86_64-linux.media-plugins .#checks.x86_64-linux.desktop .#checks.x86_64-linux.tls-library
 
       - name: Push updated pins
         if: steps.refresh.outputs.changed == 'true'

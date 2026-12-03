@@ -33,7 +33,9 @@ def prepare_bridge(state, fallback):
 class Autostart:
     def __init__(self, state, *, executable=None, config_home=None):
         self.state = state
-        paths = [state / 'installation/usr/bin/EpicGamesLauncher']
+        paths = [state / 'EpicGamesLauncher-x86_64.AppImage',
+                 state / 'installation/usr/bin/EpicGamesLauncher',
+                 Path('/usr/epic-games-launcher/installation/usr/bin/EpicGamesLauncher')]
         if executable is not None:
             paths.append(executable)
         self.executables = [form for path in paths for form in (desktop_quote(path), str(path))]

@@ -15,19 +15,20 @@ import time
 HELPER = Path(sys.argv.pop(1)).resolve()
 sys.path.insert(0, str(HELPER.parent))
 from autostart import Autostart, desktop_quote, prepare_bridge
-from launcher import DPKG_DEB, FHS_BINARY
+from launcher import APPIMAGE_NAME, SEED, install
 
 
 class UserUpdates(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory(prefix="epic-user-tests-")
         self.work = Path(self.temporary.name)
-        # Exercise paths containing spaces, including the update package name.
+        # Exercise AppImage, state, and restart paths containing spaces.
         self.state = self.work / "user data"
-        self.env = dict(os.environ, EGL_NIX_LAUNCHER_ROOT=str(self.state),
+        self.env = dict(os.environ, APPDIR="/inherited/outer-AppImage",
+                        EGL_NIX_LAUNCHER_ROOT=str(self.state),
                         XDG_CONFIG_HOME=str(self.work / "config"),
                         EGL_NIX_WRAPPER="/runtime with spaces/bin/epic-games-launcher")
-        self.binary = self.state / "installation/usr/bin/EpicGamesLauncher"
+        self.binary = self.state / APPIMAGE_NAME
 
     def tearDown(self):
         self.temporary.cleanup()
@@ -36,48 +37,44 @@ class UserUpdates(unittest.TestCase):
         return subprocess.run([str(HELPER), *map(str, args)], env=self.env,
                               capture_output=True, text=True, check=check)
 
-    def package(self, version, *, name="epic-games-launcher", binary=True):
-        tree = self.work / (version + name)
-        (tree / "DEBIAN").mkdir(parents=True)
-        (tree / "DEBIAN/control").write_text(
-            f"Package: {name}\nVersion: {version}\nArchitecture: amd64\n"
-            "Maintainer: Test <test@example.invalid>\nDescription: Fixture\n")
-        (tree / "usr/lib/epic-games-launcher").mkdir(parents=True)
-        (tree / "usr/lib/epic-games-launcher/version").write_text(version)
-        if binary:
-            (tree / "usr/bin").mkdir()
-            shutil.copyfile(shutil.which("bash"), tree / "usr/bin/EpicGamesLauncher")
-            (tree / "usr/bin/EpicGamesLauncher").chmod(0o755)
-        package = self.work / (version + name + " update.deb")
-        subprocess.run([str(DPKG_DEB), "--build", str(tree), str(package)],
-                       check=True, capture_output=True)
-        return package
+    def fixture(self):
+        # Stand in for the AppImage runtime with an executable we can drive
+        # without a display. Replacement by rename models the upstream updater.
+        staged = self.work / "replacement"
+        shutil.copyfile(shutil.which("bash"), staged)
+        staged.chmod(0o755)
+        staged.replace(self.binary)
 
     def test_update_is_preserved_by_bootstrap_and_is_writable(self):
         self.call("init")
-        self.assertTrue(os.access(self.binary, os.W_OK))
-        self.call("pkexec", "dpkg", "-i", self.package("99.0"))
+        self.assertEqual(self.binary.read_bytes(), Path(SEED).read_bytes())
+        self.assertTrue(os.access(self.binary, os.W_OK | os.X_OK))
+        self.fixture()
+        updated = self.binary.read_bytes()
         self.call("init")
-        self.assertEqual((self.state / "installation/usr/lib/epic-games-launcher/version")
-                         .read_text(), "99.0")
-        self.call("run", self.binary, "-c", "exit 0")
+        self.assertEqual(self.binary.read_bytes(), updated)
+        result = self.call("run", "-c", 'printf "%s\\n" "$APPIMAGE" "$APPIMAGE_EXTRACT_AND_RUN" "${APPDIR-unset}" "$1"',
+                           "fixture", "argument with spaces")
+        self.assertEqual(result.stdout.splitlines(), [str(self.binary), "1", "unset", "argument with spaces"])
         self.assertFalse((self.work / "config/autostart/epic-games-launcher.desktop").exists())
         self.assertTrue((self.state / "launch").is_file())
-        ownership = self.call("dpkg", "-S", self.binary).stdout
-        self.assertIn("epic-games-launcher:", ownership)
-        self.assertIn(str(self.binary), ownership)
-        self.assertEqual(self.call("dpkg", "-S", FHS_BINARY).stdout,
-                         "epic-games-launcher: /usr/bin/EpicGamesLauncher\n")
-        self.assertNotEqual(self.call("dpkg", "-S", FHS_BINARY + ".other",
-                                      check=False).returncode, 0)
 
-    def test_failed_or_wrong_package_leaves_installation_intact(self):
-        self.call("pkexec", "dpkg", "-i", self.package("1.0"))
-        for package in (self.package("2.0", name="other-package"),
-                        self.package("3.0", binary=False), self.work / "missing.deb"):
-            self.assertNotEqual(self.call("pkexec", "dpkg", "-i", package, check=False).returncode, 0)
-            self.assertEqual((self.state / "installation/usr/lib/epic-games-launcher/version")
-                             .read_text(), "1.0")
+    def test_migrates_debian_installation_without_touching_it(self):
+        previous = self.state / "installation/usr/bin/EpicGamesLauncher"
+        previous.parent.mkdir(parents=True)
+        previous.write_text("previous Debian installation")
+        self.call("init")
+        self.assertEqual(self.binary.read_bytes(), Path(SEED).read_bytes())
+        self.assertEqual(previous.read_text(), "previous Debian installation")
+
+    def test_invalid_seed_does_not_leave_partial_installation(self):
+        import unittest.mock
+        invalid = self.work / "invalid.AppImage"
+        invalid.write_bytes(b"not an AppImage")
+        with unittest.mock.patch.dict(os.environ, self.env):
+            with self.assertRaises(ValueError):
+                install(invalid)
+        self.assertFalse(self.binary.exists())
         self.assertEqual(list(self.state.glob(".install-*")), [])
 
     def test_concurrent_first_launch_is_safe(self):
@@ -113,9 +110,9 @@ class UserUpdates(unittest.TestCase):
     def test_autostart_enable_disable_and_reenable_remain_app_owned(self):
         self.call("init")
         # Pass the config location explicitly without changing the host environment.
-        adapter = Autostart(self.state, executable=FHS_BINARY, config_home=self.env["XDG_CONFIG_HOME"])
-        raw = "[Desktop Entry]\nType=Application\nExec=" + desktop_quote(FHS_BINARY) + ' --autostart "a b" %u\nHidden=false\n'
-        expected = raw.replace(desktop_quote(FHS_BINARY), desktop_quote(self.state / "launch"))
+        adapter = Autostart(self.state, executable=str(self.binary), config_home=self.env["XDG_CONFIG_HOME"])
+        raw = "[Desktop Entry]\nType=Application\nExec=" + desktop_quote(self.binary) + ' --autostart "a b" %u\nHidden=false\n'
+        expected = raw.replace(desktop_quote(self.binary), desktop_quote(self.state / "launch"))
 
         def wait_for_expected():
             deadline = time.monotonic() + 3
@@ -144,11 +141,14 @@ class UserUpdates(unittest.TestCase):
     def test_autostart_migrates_existing_entry_but_leaves_other_commands(self):
         adapter = Autostart(self.state, config_home=self.env["XDG_CONFIG_HOME"])
         adapter.directory.mkdir(parents=True)
-        # Existing versions wrote unquoted paths even with spaces.
-        adapter.entry.write_text("[Desktop Entry]\nExec=" + str(self.binary) + " --autostart\n")
-        adapter.repair()
-        self.assertEqual(adapter.entry.read_text(), "[Desktop Entry]\nExec=" +
-                         desktop_quote(self.state / "launch") + " --autostart\n")
+        # Migrate both previous Debian paths and current AppImage commands.
+        for executable in (self.binary,
+                           self.state / "installation/usr/bin/EpicGamesLauncher",
+                           Path("/usr/epic-games-launcher/installation/usr/bin/EpicGamesLauncher")):
+            adapter.entry.write_text("[Desktop Entry]\nExec=" + str(executable) + " --autostart\n")
+            adapter.repair()
+            self.assertEqual(adapter.entry.read_text(), "[Desktop Entry]\nExec=" +
+                             desktop_quote(self.state / "launch") + " --autostart\n")
         other = "[Desktop Entry]\nExec=/some/other/launcher --autostart\nHidden=true\n"
         adapter.entry.write_text(other)
         adapter.repair()
@@ -156,7 +156,7 @@ class UserUpdates(unittest.TestCase):
 
     def test_autostart_is_repaired_after_launcher_restarts(self):
         self.call("init")
-        self.call("dpkg", "-i", self.package("99.0"))
+        self.fixture()
         entry = Path(self.env["XDG_CONFIG_HOME"]) / "autostart/epic-games-launcher.desktop"
         successor = self.work / "successor"
         successor.write_text(
@@ -165,18 +165,48 @@ class UserUpdates(unittest.TestCase):
             'exit 7\n'
         )
         result = self.call(
-            "run", self.binary, "-c", '"$1" "$2" "$$" "$1" "$3" &', "original",
+            "run", "-c", '"$1" "$2" "$$" "$1" "$3" &', "original",
             self.binary, successor, entry, check=False,
         )
         self.assertEqual(entry.read_text(), "[Desktop Entry]\nExec=" +
                          desktop_quote(self.state / "launch") + " --autostart\n")
         self.assertEqual(result.returncode, 7, result.stderr)
 
-    def test_adapters_reject_unrelated_commands(self):
-        for command in (("pkexec", "sh", "-c", "true"), ("sudo", "id"),
-                        ("dpkg", "--remove", "epic-games-launcher")):
-            self.assertNotEqual(self.call(*command, check=False).returncode, 0)
-        self.assertFalse(self.state.exists())
+    def test_restart_with_new_extracted_binary_is_supervised(self):
+        self.call("init")
+        self.fixture()
+        extracted = self.work / "new appdir/usr/bin/EpicGamesLauncher"
+        extracted.parent.mkdir(parents=True)
+        shutil.copyfile(shutil.which("bash"), extracted)
+        extracted.chmod(0o755)
+        successor = self.work / "new launcher"
+        successor.write_text(
+            'touch "$2"\n'
+            'while kill -0 "$1" 2>/dev/null; do sleep 0.01; done\n'
+            'sleep 0.1\n'
+            'exit 9\n')
+        # The new launcher's inode differs from both the image and old payload.
+        result = self.call("run", "-c",
+                           '"$1" "$2" "$$" "$3" & while [ ! -f "$3" ]; do sleep 0.01; done',
+                           "original", extracted, successor, self.work / "ready", check=False)
+        self.assertEqual(result.returncode, 9, result.stderr)
+
+    def test_restart_through_appimage_extractor_is_supervised(self):
+        self.call("init")
+        self.fixture()
+        extractor = self.work / "appimage extractor"
+        # A script interpreter has a different inode and name from the image.
+        extractor.write_text(
+            '#!' + shutil.which("bash") + '\n'
+            'touch "$2"\n'
+            'while kill -0 "$3" 2>/dev/null; do sleep 0.01; done\n'
+            'exit 11\n')
+        extractor.chmod(0o755)
+        result = self.call("run", "-c",
+                           '\"$1\" \"$APPIMAGE\" \"$2\" \"$$\" & while [ ! -f \"$2\" ]; do sleep 0.01; done',
+                           "original", extractor, self.work / "ready", check=False)
+        self.assertEqual(result.returncode, 11, result.stderr)
+
 
 
 if __name__ == "__main__":
