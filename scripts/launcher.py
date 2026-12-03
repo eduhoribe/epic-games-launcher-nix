@@ -13,6 +13,7 @@ from autostart import Autostart, prepare_bridge
 import tempfile
 
 SEED = "@seed@"
+APPIMAGE_EXEC = "@appimageExec@"
 APPIMAGE_NAME = "EpicGamesLauncher-x86_64.AppImage"
 PR_SET_CHILD_SUBREAPER = 36
 
@@ -90,7 +91,7 @@ def run(binary, arguments):
                 pass
 
     with Autostart(root(), executable=binary):
-        launcher_pid = os.posix_spawn(binary, [binary, *arguments], os.environ,
+        launcher_pid = os.posix_spawn(APPIMAGE_EXEC, [APPIMAGE_EXEC, binary, *arguments], os.environ,
                                       setsigdef=(signal.SIGPIPE, signal.SIGXFSZ))
         for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
             signal.signal(number, forward)
@@ -114,7 +115,7 @@ def main():
         return 0
     if command == "run":
         binary = str(root() / APPIMAGE_NAME)
-        # The native runtime sets APPDIR to the extracted payload. APPIMAGE must
+        # The extractor sets APPDIR to the extracted payload. APPIMAGE must
         # remain the writable image: Epic uses it for update installation and
         # relaunch. Extraction mode also applies to self-update restarts.
         os.environ.pop("APPDIR", None)

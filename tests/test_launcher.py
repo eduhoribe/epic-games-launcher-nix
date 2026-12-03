@@ -4,6 +4,7 @@ Run: python3 tests/test_launcher.py /nix/store/...-user-updater/libexec/launcher
 """
 import concurrent.futures
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -12,7 +13,18 @@ import tempfile
 import unittest
 import time
 
-HELPER = Path(sys.argv.pop(1)).resolve()
+INSTALLED_HELPER = Path(sys.argv.pop(1)).resolve()
+# Drive supervision with a small executable fixture, bypassing SquashFS only
+# in this test copy. Image decoding is checked with the real runtime separately.
+TEST_RUNTIME = tempfile.TemporaryDirectory(prefix="epic-test-runtime-")
+HELPER = Path(TEST_RUNTIME.name) / "launcher.py"
+dispatch = Path(TEST_RUNTIME.name) / "dispatch"
+dispatch.write_text('#!' + shutil.which("bash") + '\nexec "$@"\n')
+dispatch.chmod(0o755)
+HELPER.write_text(re.sub(r'^APPIMAGE_EXEC = .*$', 'APPIMAGE_EXEC = ' + repr(str(dispatch)),
+                         INSTALLED_HELPER.read_text(), flags=re.MULTILINE))
+HELPER.chmod(0o755)
+shutil.copyfile(INSTALLED_HELPER.parent / "autostart.py", HELPER.parent / "autostart.py")
 sys.path.insert(0, str(HELPER.parent))
 from autostart import Autostart, desktop_quote, prepare_bridge
 from launcher import APPIMAGE_NAME, SEED, install

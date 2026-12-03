@@ -13,7 +13,7 @@
       };
 
     checks.x86_64-linux = {
-      inherit (self.packages.x86_64-linux.default.tests) user-updates media-plugins desktop tls-library;
+      inherit (self.packages.x86_64-linux.default.tests) user-updates media-plugins desktop tls-library image-formats;
     };
 
     nixosModules = {

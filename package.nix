@@ -1,5 +1,5 @@
 { lib, fetchurl, runCommand, writeShellScript, python3, coreutils, buildFHSEnv
-, appimageTools, glib-networking
+, appimageTools, glib-networking, xvfb-run
 }:
 
 let
@@ -16,11 +16,34 @@ let
     inherit pname version src;
   };
 
+  # Use Nix's WebKit/GTK stack: the Ubuntu AppImage WebKit omits AVIF,
+  # which the store CDN serves for most artwork. Keep the original executable
+  # and APPDIR/APPIMAGE so resources and the signed updater still work.
+  appimageStart = writeShellScript "epic-games-launcher-appdir" ''
+    export LD_LIBRARY_PATH="${launcher.fhsenv}/usr/lib64:${launcher.fhsenv}/usr/lib"
+    unset GTK_PATH GTK_EXE_PREFIX GTK_DATA_PREFIX GTK_IM_MODULE_FILE
+    unset GDK_PIXBUF_MODULE_FILE GI_TYPELIB_PATH GSETTINGS_SCHEMA_DIR
+    if [ -n "''${APPIMAGE_DEBUG_EXEC:-}" ]; then
+      exec "$APPIMAGE_DEBUG_EXEC" "$@"
+    fi
+    exec "$APPDIR/usr/bin/EpicGamesLauncher" "$@"
+  '';
+
+  appimageExec = runCommand "${pname}-appimage-exec" { } ''
+    mkdir -p "$out/bin"
+    cp ${appimageTools.appimage-exec}/bin/appimage-exec.sh "$out/bin/appimage-exec"
+    chmod u+w "$out/bin/appimage-exec"
+    substituteInPlace "$out/bin/appimage-exec" \
+      --replace-fail 'exec "$APPDIR/AppRun" "$@"' 'exec ${appimageStart} "$@"' \
+      --replace-fail 'exec "$APPIMAGE_DEBUG_EXEC"' 'exec ${appimageStart} "$@"'
+  '';
+
   updater = runCommand "${pname}-user-updater" { } ''
     mkdir -p "$out/libexec"
     substitute ${./scripts/launcher.py} "$out/libexec/launcher.py" \
       --subst-var-by python ${python3}/bin/python3 \
-      --subst-var-by seed ${src}
+      --subst-var-by seed ${src} \
+      --subst-var-by appimageExec ${appimageExec}/bin/appimage-exec
     cp ${./scripts/autostart.py} "$out/libexec/autostart.py"
     chmod +x "$out/libexec/launcher.py"
   '';
@@ -64,7 +87,7 @@ let
         if [ -e "$handler" ]; then
           interpreter=$(${coreutils}/bin/readlink -f "$handler")
           appimageBinfmtArgs+=(
-            --ro-bind ${appimageTools.appimage-exec}/bin/appimage-exec.sh "$interpreter"
+            --ro-bind ${appimageExec}/bin/appimage-exec "$interpreter"
           )
         fi
       done
@@ -85,6 +108,23 @@ let
 
     passthru = {
       inherit updater;
+      tests.image-formats = runCommand "${pname}-image-format-tests" {
+        nativeBuildInputs = [ xvfb-run ];
+      } ''
+        substitute ${./tests/test_images.py} "$TMPDIR/image-probe" \
+          --subst-var-by python ${python3}/bin/python3
+        chmod +x "$TMPDIR/image-probe"
+        export HOME="$TMPDIR/home"
+        mkdir -p "$HOME"
+        export APPDIR=${contents}
+        export APPIMAGE_DEBUG_EXEC="$TMPDIR/image-probe"
+        export LIBGL_ALWAYS_SOFTWARE=1
+        # This check uses generated artwork and an isolated local WebView.
+        # It has no account data, network requests, or sandbox privileges.
+        export WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS=1
+        xvfb-run -a ${appimageStart}
+        touch "$out"
+      '';
       tests.desktop = runCommand "${pname}-desktop-tests" { } ''
         desktop="${launcher}/share/applications/epic-games-launcher.desktop"
         icon=$(sed -n 's/^Icon=//p' "$desktop")

@@ -56,14 +56,15 @@ and made writable and executable. Subsequent launches reuse that copy. Nix
 rebuilds and rollbacks do not replace or downgrade it.
 
 Epic's built-in updater checks and verifies its downloads, replaces the writable
-AppImage, and relaunches it in the Nix FHS environment. The `APPIMAGE` environment
-variable points to that copy, and `APPIMAGE_EXTRACT_AND_RUN=1` lets the native
-AppImage runtime run without FUSE, including after an update. No root access or
-Debian package manager adapter is needed. On NixOS systems with AppImage binfmt
+AppImage, and relaunches it in the Nix FHS environment. The wrapper extracts the
+AppImage into the per-user cache and runs its launcher without FUSE. The
+`APPIMAGE` environment variable points to the writable image used by the updater.
+No root access or Debian package manager adapter is needed. On NixOS systems with AppImage binfmt
 handlers, the wrapper uses the extractor directly inside its own FHS namespace.
 This also keeps game dependencies such as GnuTLS available after a relaunch.
-Game downloads and updates remain
-managed by the launcher.
+The extracted launcher uses Nix's WebKit/GTK libraries rather than the bundled
+Ubuntu stack, which lacks support for the AVIF images used by the store.
+Game downloads and updates remain managed by the launcher.
 
 Existing installations migrate automatically on the next launch. The previous
 `installation/` Debian payload is retained but no longer used; launcher settings,
