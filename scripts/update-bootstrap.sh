@@ -5,7 +5,30 @@ cd -- "$(dirname -- "$0")/.."
 pin=bootstrap.json
 
 url=$(jq --exit-status --raw-output '.url' "$pin")
-download=$(nix store prefetch-file --refresh --json "$url")
+# Epic's installer redirects to a release-specific AppImage URL. Use that
+# same URL for the version and the download so they come from one release.
+release_url=$(curl --fail --silent --show-error --head --location \
+    --proto '=https' --proto-redir '=https' --retry 3 \
+    --output /dev/null --write-out '%{url_effective}' "$url")
+version=$(python3 - "$release_url" <<'PY'
+import re
+import sys
+from urllib.parse import unquote, urlsplit
+
+path = unquote(urlsplit(sys.argv[1]).path)
+release = re.fullmatch(
+    r"/Builds/EGLv2/([0-9]+\.[0-9]+\.[0-9]+"
+    r"(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)/Linux/EpicGamesLauncher-x86_64\.AppImage",
+    path,
+)
+if release is None:
+    sys.exit("Could not identify the Epic Games Launcher version in the download URL")
+print(release[1])
+PY
+)
+
+download=$(nix store prefetch-file --refresh --json \
+    --name EpicGamesLauncher-x86_64.AppImage "$release_url")
 appimage=$(jq --exit-status --raw-output '.storePath' <<< "$download")
 hash=$(jq --exit-status --raw-output '.hash' <<< "$download")
 
@@ -22,22 +45,16 @@ contents=$(nix build --no-link --print-out-paths --impure \
       src = builtins.storePath image;
     }')
 
-# Upstream does not include version metadata in its desktop file. Read the
-# embedded startup banner instead; fail if its format changes.
-version=$(python3 - "$contents/usr/bin/EpicGamesLauncher" <<'PY'
+# Validate the executable before updating the pin.
+python3 - "$contents/usr/bin/EpicGamesLauncher" <<'PY'
 from pathlib import Path
-import re
 import sys
 
-binary = Path(sys.argv[1]).read_bytes()
-if binary[:7] != b"\x7fELF\x02\x01\x01" or binary[18:20] != b"\x3e\x00":
+with Path(sys.argv[1]).open("rb") as executable:
+    header = executable.read(20)
+if header[:7] != b"\x7fELF\x02\x01\x01" or header[18:20] != b"\x3e\x00":
     sys.exit("Expected an x86_64 Epic Games Launcher executable")
-versions = set(re.findall(rb" INFO Epic Games Launcher ([0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.+-]+)?) ", binary))
-if len(versions) != 1:
-    sys.exit("Could not identify a unique Epic Games Launcher version")
-print(versions.pop().decode("ascii"))
 PY
-)
 
 updated_pin=$(mktemp "${pin}.XXXXXX")
 trap 'rm -f -- "$updated_pin"' EXIT
