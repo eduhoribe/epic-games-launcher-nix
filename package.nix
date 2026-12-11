@@ -104,6 +104,16 @@ let
         --replace-fail 'Exec=EpicGamesLauncher' "Exec=$out/bin/${pname}" \
         --replace-fail 'Icon=EpicGamesLauncher' \
           "Icon=$out/share/icons/hicolor/256x256/apps/EpicGamesLauncher.png"
+
+      # Wayland matches the window's app_id to a desktop filename. Epic uses
+      # EpicGamesLauncher, while its upstream desktop file uses the package
+      # name. Keep the existing menu/pinned entry and add a hidden identity
+      # alias so Plasma can resolve the window's icon without a duplicate menu
+      # entry or URL handler.
+      chmod u+w "$out/share/applications"
+      sed '/^MimeType=/d' "$out/share/applications/epic-games-launcher.desktop" \
+        > "$out/share/applications/EpicGamesLauncher.desktop"
+      printf '\nNoDisplay=true\n' >> "$out/share/applications/EpicGamesLauncher.desktop"
     '';
 
     passthru = {
@@ -130,6 +140,29 @@ let
         icon=$(sed -n 's/^Icon=//p' "$desktop")
         test -s "$icon"
         grep -Fx "Exec=${launcher}/bin/${pname} %u" "$desktop"
+        export XDG_DATA_HOME="$TMPDIR/data"
+        export XDG_DATA_DIRS="${launcher}/share"
+        ${python3}/bin/python3 - <<'PYTHON'
+        import ctypes
+        from pathlib import Path
+
+        gio = ctypes.CDLL("${launcher.fhsenv}/usr/lib64/libgio-2.0.so.0")
+        gio.g_desktop_app_info_new.argtypes = [ctypes.c_char_p]
+        gio.g_desktop_app_info_new.restype = ctypes.c_void_p
+        gio.g_app_info_get_icon.argtypes = [ctypes.c_void_p]
+        gio.g_app_info_get_icon.restype = ctypes.c_void_p
+        gio.g_icon_to_string.argtypes = [ctypes.c_void_p]
+        gio.g_icon_to_string.restype = ctypes.c_char_p
+        gio.g_app_info_should_show.argtypes = [ctypes.c_void_p]
+        gio.g_app_info_should_show.restype = ctypes.c_int
+        for desktop_id, visible in ((b"epic-games-launcher.desktop", True),
+                                    (b"EpicGamesLauncher.desktop", False)):
+            app = gio.g_desktop_app_info_new(desktop_id)
+            assert app, f"Desktop identity not found: {desktop_id!r}"
+            icon = gio.g_icon_to_string(gio.g_app_info_get_icon(app))
+            assert icon and Path(icon.decode()).is_file(), "Window icon cannot be resolved"
+            assert bool(gio.g_app_info_should_show(app)) == visible
+        PYTHON
         touch "$out"
       '';
       tests.tls-library = runCommand "${pname}-tls-library-tests" { } ''
