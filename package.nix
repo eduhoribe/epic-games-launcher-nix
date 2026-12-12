@@ -21,6 +21,10 @@ let
   # and APPDIR/APPIMAGE so resources and the signed updater still work.
   appimageStart = writeShellScript "epic-games-launcher-appdir" ''
     export LD_LIBRARY_PATH="${launcher.fhsenv}/usr/lib64:${launcher.fhsenv}/usr/lib"
+    # Epic filters GIO_EXTRA_MODULES against APPDIR. Set the primary module
+    # directory so GIO loads the TLS backend built for Nix's GLib.
+    unset GIO_EXTRA_MODULES
+    export GIO_MODULE_DIR="${glib-networking}/lib/gio/modules"
     unset GTK_PATH GTK_EXE_PREFIX GTK_DATA_PREFIX GTK_IM_MODULE_FILE
     unset GDK_PIXBUF_MODULE_FILE GI_TYPELIB_PATH GSETTINGS_SCHEMA_DIR
     if [ -n "''${APPIMAGE_DEBUG_EXEC:-}" ]; then
@@ -93,10 +97,6 @@ let
       done
     '';
     extraBwrapArgs = [ ''"''${appimageBinfmtArgs[@]}"'' ];
-    profile = ''
-      export GIO_EXTRA_MODULES="${glib-networking}/lib/gio/modules"
-    '';
-
     extraInstallCommands = ''
       mkdir -p "$out/share"
       cp -r ${contents}/usr/share/applications ${contents}/usr/share/icons "$out/share/"
@@ -166,13 +166,24 @@ let
         touch "$out"
       '';
       tests.tls-library = runCommand "${pname}-tls-library-tests" { } ''
-        # Validate the library and transitive dependencies exposed to Proton.
-        ${python3}/bin/python3 - <<'PYTHON'
+        cat > "$TMPDIR/tls-probe" <<'PYTHON'
+        #!${python3}/bin/python3
         import ctypes
-        tls = ctypes.CDLL("${launcher.fhsenv}/usr/lib64/libgnutls.so.30")
+
+        # Validate the library and transitive dependencies exposed to Proton.
+        tls = ctypes.CDLL("libgnutls.so.30")
         tls.gnutls_check_version.restype = ctypes.c_char_p
         assert tls.gnutls_check_version(None)
+
+        # WebKit uses GIO to find a TLS backend for HTTPS.
+        gio = ctypes.CDLL("libgio-2.0.so.0")
+        gio.g_tls_backend_get_default.restype = ctypes.c_void_p
+        gio.g_tls_backend_supports_tls.argtypes = [ctypes.c_void_p]
+        gio.g_tls_backend_supports_tls.restype = ctypes.c_int
+        assert gio.g_tls_backend_supports_tls(gio.g_tls_backend_get_default()), "GIO TLS backend unavailable"
         PYTHON
+        chmod +x "$TMPDIR/tls-probe"
+        APPIMAGE_DEBUG_EXEC="$TMPDIR/tls-probe" ${appimageStart}
         touch "$out"
       '';
       tests.media-plugins = runCommand "${pname}-media-plugin-tests" { } ''
