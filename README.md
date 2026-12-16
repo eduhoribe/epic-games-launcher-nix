@@ -68,8 +68,10 @@ Game downloads and updates remain managed by the launcher.
 
 Existing installations migrate automatically on the next launch. The previous
 `installation/` Debian payload is retained but no longer used; launcher settings,
-sign-in state, and games stay in their existing locations. Autostart entries
-continue to launch through the installed Nix runtime.
+sign-in state, and games stay in their existing locations. Home Manager repairs
+existing Epic autostart entries during activation. For other installs, fully
+quit Epic from the tray and run `epic-games-launcher` once to repair a direct
+AppImage login entry. A direct launch bypasses the AVIF-capable WebKit.
 
 Epic's per-user application updates remain independent of system rebuilds.
 Future upstream library requirements may still require a Nix runtime update.

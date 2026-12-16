@@ -166,6 +166,21 @@ class UserUpdates(unittest.TestCase):
         adapter.repair()
         self.assertEqual(adapter.entry.read_text(), other)
 
+    def test_activation_repairs_direct_login_without_installing_appimage(self):
+        args = ("repair-autostart", self.env["EGL_NIX_WRAPPER"])
+        self.call(*args)
+        self.assertFalse(self.state.exists())
+        entry = Path(self.env["XDG_CONFIG_HOME"]) / "autostart/epic-games-launcher.desktop"
+        entry.parent.mkdir(parents=True)
+        entry.write_text(f"[Desktop Entry]\nExec={self.binary} --autostart\nHidden=true\n")
+        self.call(*args)
+        self.call(*args)
+        bridge = self.state / "launch"
+        self.assertTrue(os.access(bridge, os.X_OK))
+        self.assertEqual(entry.read_text(),
+                         f"[Desktop Entry]\nExec={desktop_quote(bridge)} --autostart\nHidden=true\n")
+        self.assertFalse(self.binary.exists())
+
     def test_autostart_is_repaired_after_launcher_restarts(self):
         self.call("init")
         self.fixture()

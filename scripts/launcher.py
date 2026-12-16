@@ -105,6 +105,15 @@ def run(binary, arguments):
 
 def main():
     command, *arguments = sys.argv[1:]
+    if command == "repair-autostart" and len(arguments) == 1:
+        adapter = Autostart(root())
+        if adapter.entry.is_file() and not adapter.entry.is_symlink():
+            root().mkdir(parents=True, exist_ok=True)
+            with (root() / "install.lock").open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                prepare_bridge(root(), arguments[0])
+                adapter.repair()
+        return 0
     if command == "init" and not arguments:
         install(Path(SEED))
         with (root() / "install.lock").open("a") as lock:
